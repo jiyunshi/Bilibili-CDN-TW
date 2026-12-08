@@ -1,6 +1,6 @@
 # <a name="zh-tw"></a>Bilibili CDN 台灣優化
 
-[![version](https://img.shields.io/badge/version-1.5.0-3f8fa3?style=flat-square)](./CHANGELOG.md) [![license](https://img.shields.io/badge/license-MIT-4f7d4d?style=flat-square)](./LICENSE) ![runtime](https://img.shields.io/badge/runtime-Tampermonkey-a5701f?style=flat-square) ![dependencies](https://img.shields.io/badge/dependencies-zero-4f7d4d?style=flat-square)
+[![version](https://img.shields.io/badge/version-1.5.1-3f8fa3?style=flat-square)](./CHANGELOG.md) [![license](https://img.shields.io/badge/license-MIT-4f7d4d?style=flat-square)](./LICENSE) ![runtime](https://img.shields.io/badge/runtime-Tampermonkey-a5701f?style=flat-square) ![dependencies](https://img.shields.io/badge/dependencies-zero-4f7d4d?style=flat-square)
 
 **在台灣觀看 Bilibili 時，自動挑選連線較順暢的影片伺服器，減少轉圈與卡頓。**
 
@@ -145,10 +145,11 @@ BiliCDN.reset(); location.reload()
 
 ## <a name="releases"></a>版本沿革
 
-完整的變更內容請參閱 [`CHANGELOG.md`](./CHANGELOG.md)。**目前建議使用 `v1.5.0`。**
+完整的變更內容請參閱 [`CHANGELOG.md`](./CHANGELOG.md)。**目前建議使用 `v1.5.1`。**
 
 | 版本 | 重點 |
 | :--- | :--- |
+| **v1.5.1** | **拖動時間軸後更快恢復播放；低畫質時緩衝更長。** B 站播放器拖到未緩衝的位置時，常會白等約 0.3 秒才開始下載；現在偵測到這種情況會立刻讓它開始抓，4K 實測恢復播放從約 0.87 秒縮短到約 0.67 秒。1080P 以下的畫質，前方緩衝從 70 秒加長到最多 180 秒（在瀏覽器的記憶體額度內，切到 4K 時會自動降回），網路晚上變慢時比較不容易卡。 |
 | **v1.5.0** | **節點紀錄依網路分開，並開始記錄實際的卡頓。** 換 Wi-Fi、開手機熱點或 VPN 時，腳本會偵測到換了網路，改用那個網路自己的測速紀錄，不再拿別的網路量到的「哪個節點最快」來用。新增「累計播放品質」：跨分頁、跨工作階段統計觀看時數、真正的卡頓次數與秒數（分晚間與其他時段），以及慢片段補發、換節點等救援的觸發次數，可從選單「📈 累計播放品質」或診斷報告查看。省頻寬模式改為在能硬體解碼的格式中挑碼率最低的（常常是 AV1）。播放器只修剪一部分緩衝時不再暫停卡頓判定；卡頓後的 4K 測速改為等新節點補回緩衝再進行，不跟播放搶頻寬。另有分流下載實驗 `BiliCDN.splitTest()`（開發者實測：在快速網路上沒有幫助）。 |
 | **v1.4.3** | **修正 Violentmonkey 點選單功能時出現錯誤。** 腳本改為只在最上層頁面執行（`@noframes`）。舊版也會被注入 B 站頁面裡的 iframe，Violentmonkey 會把選單指令送到每個 frame，在注入失敗的 frame 裡就會丟出 `(intermediate value)… is not a function`。Tampermonkey 使用者不受影響。 |
 | **v1.4.2** | **修正「腳本沒有作用」與「換片後不測速」。** B 站首頁現在會把未登入的訪客導向帶語系的網址（例如 `/zh-Hant/video/…`），舊版不認得這種網址，腳本完全不會啟動；現在有沒有語系前綴都能運作。另外，從合集清單、分 P 或自動連播換到下一支影片時，舊版會把新影片剛取得的資料清掉，導致整支影片不測速、卡頓判定用錯標準；B 站預先載入其他影片、或滑鼠停在推薦影片上出現預覽時，也會干擾正在播放的影片。這些都已修正，回報問題用的診斷報告也多了一行「換片判定」。 |
@@ -300,7 +301,7 @@ MIT License。本軟體依現況提供，不保證能改善所有網路環境。
 
 ## <a name="english"></a>English
 
-[![version](https://img.shields.io/badge/version-1.5.0-3f8fa3?style=flat-square)](./CHANGELOG.md) [![license](https://img.shields.io/badge/license-MIT-4f7d4d?style=flat-square)](./LICENSE) ![runtime](https://img.shields.io/badge/runtime-Tampermonkey-a5701f?style=flat-square)
+[![version](https://img.shields.io/badge/version-1.5.1-3f8fa3?style=flat-square)](./CHANGELOG.md) [![license](https://img.shields.io/badge/license-MIT-4f7d4d?style=flat-square)](./LICENSE) ![runtime](https://img.shields.io/badge/runtime-Tampermonkey-a5701f?style=flat-square)
 
 **Automatically picks faster video servers when watching Bilibili from Taiwan, so videos spin and stall less.**
 
@@ -374,10 +375,11 @@ Bilibili plays DASH streams: before playback the player fetches "playback info" 
 
 ### Releases
 
-See [`CHANGELOG.md`](./CHANGELOG.md). **`v1.5.0` is the recommended release.**
+See [`CHANGELOG.md`](./CHANGELOG.md). **`v1.5.1` is the recommended release.**
 
 | Version | Highlights |
 | :--- | :--- |
+| **v1.5.1** | **Faster recovery after seeking; longer buffer at lower qualities.** When you jump to an unbuffered point, Bilibili's player often idles for about 0.3 s before it starts downloading; the script now detects this and starts the download immediately (4K measurement: resume time from about 0.87 s to about 0.67 s). At 1080P and below, the forward buffer grows from 70 s to up to 180 s, within the browser's memory quota and automatically reduced again when switching to 4K, so evening slowdowns are less likely to cause stalls. |
 | **v1.5.0** | **Learned server data is now kept per network, and real stalls are recorded.** When you switch Wi-Fi, tether to a phone or turn on a VPN, the script notices the network changed and uses that network's own measurements instead of rankings learned elsewhere. A new cumulative playback-quality record tracks, across tabs and sessions, hours watched, actual stalls (count and seconds, evening vs. other hours) and how often rescue mechanisms fired; see the 📈 menu item or the diagnostics report. Bandwidth-saving mode now picks the lowest-bitrate codec that can be hardware-decoded (often AV1). A partial buffer trim by the player no longer pauses stall detection, and the 4K speed test after a stall waits for the new server to refill the buffer instead of competing with playback. Also adds a split-download experiment, `BiliCDN.splitTest()` (developer measurement: no gain on a fast connection). |
 | **v1.4.3** | **Fixes an error when using the menu in Violentmonkey.** The script now runs only in the top-level page (`@noframes`). Older versions were also injected into iframes on Bilibili pages; Violentmonkey sends menu commands to every frame, and a frame where injection had failed threw `(intermediate value)… is not a function`. Tampermonkey users are not affected. |
 | **v1.4.2** | **Fixes "the script does nothing" and "no speed test after switching videos."** Bilibili now sends signed-out visitors to language-prefixed URLs (e.g. `/zh-Hant/video/…`), which older versions did not recognise, so the script never started; it now works with or without the prefix. Switching videos from a collection list, a multi-part video or autoplay used to wipe the data just fetched for the new video, leaving it without a speed test and with the wrong stall thresholds. Videos that Bilibili preloads, and the hover previews on recommended videos, no longer disturb the one that is playing. The diagnostics report gains a "video switch detection" line. |

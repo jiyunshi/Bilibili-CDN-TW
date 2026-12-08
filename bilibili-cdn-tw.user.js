@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      1.5.0
+// @version      1.5.1
 // @description  改善台灣網路觀看 Bilibili 影片時的 CDN 連線穩定度，支援自動切換與卡頓監測
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -71,7 +71,7 @@ var BlockWebRTC = true
 
 // ── 版本號 ────────────────────────────────────────────────────────────
 // 單一事實來源：優先讀 Tampermonkey 注入的 GM_info（跟著 @version 走，改版不用四處手動同步）。
-const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.5.0'
+const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.5.1'
 const parseVer = (v) => String(v || '0').split('.').map(n => parseInt(n, 10) || 0)
 const verGte = (a, b) => {
     const A = parseVer(a), B = parseVer(b)
@@ -874,6 +874,138 @@ const classifyBufferDrop = (prevEnd, be, ct) => {
     if (!(prevEnd > 0) || !(be < prevEnd - 1)) return 'none'
     return (be - ct) >= TRIM_KEEP_AHEAD_SEC ? 'partial' : 'rebuild'
 }
+
+// ── 拖動後提早喚醒播放器的下載排程（v1.5.1）──────────────────────────────
+// B 站播放器核心是改過的 dash.js，下載排程器（ScheduleController）每 300ms 檢查一次（閉包常數 E=300）。
+// 拖到緩衝範圍外時，它會先清掉舊緩衝；清除只要 3～8ms，但排程器第一次檢查大約在第 9ms——
+// 清除先做完就立刻發出請求（約 33ms），排程器先檢查就得等下一輪，第一個請求拖到約 312ms。
+// 清除完成的事件（BUFFER_CLEARED）只在排程器「已停止」時才重啟它，所以這 280ms 純粹是空等。
+// 2026-12-08 實機（4K、香港節點）：同一支片拖動，輸掉競態的比例從 1/10 到 7/7 都有，看頁面當下負載。
+//
+// 做法：拖動後 SEEK_KICK_AT_MS 還沒有任何片段請求發出（＝輸掉競態，下一輪要到 ~309ms），
+// 就對 <video> 補發一次 seeking 事件。dash.js 收到後走 onPlaybackSeeking 的「沒有請求在處理中 → eh(0)」路徑，立刻排程。
+// 實機 7 次：第一個請求 312ms → 32ms，0 次中止。
+// 時機的取捨：太早補發，排程器若正好已決定要請求、XHR 還沒送出，onPlaybackSeeking 看到「處理中但沒有載入中的請求」
+// 會把它中止重來（實測 60ms 時補發發生過一次）。贏得競態的請求約 33ms 發出，等到 SEEK_KICK_AT_MS 才看，
+// 只要那之前有任何片段請求（影片或音訊）發出就不動——只處理「確定輸掉競態」的情況。
+const SEEK_KICK_AT_MS = 100
+const SeekKick = (() => {
+    let lastSegSendAt = 0
+    let seq = 0
+    const stats = { seeks: 0, kicks: 0, skippedSent: 0, skippedSettled: 0, recent: [] }
+    const noteSegmentSend = () => { lastSegSendAt = performance.now() }
+    const onSeeking = (v, ev) => {
+        // 自己補發的事件（isTrusted=false）不再觸發一輪
+        if (!v || (ev && ev.isTrusted === false) || disabled) return
+        const my = ++seq
+        const seekAt = performance.now()
+        stats.seeks++
+        setTimeout(() => {
+            if (my !== seq) return                       // 這段期間又拖了一次，交給新的那次
+            if (lastSegSendAt >= seekAt) { stats.skippedSent++; return }
+            if (!v.seeking) { stats.skippedSettled++; return }   // 拖到已緩衝的位置，不需要下載
+            stats.kicks++
+            try { v.dispatchEvent(new (unsafeWindow.Event || Event)('seeking')) } catch {}
+            const kickedAt = performance.now()
+            setTimeout(() => {
+                const r = { at: new Date().toLocaleTimeString(), sentMs: lastSegSendAt >= kickedAt ? Math.round(lastSegSendAt - seekAt) : null }
+                stats.recent.push(r)
+                if (stats.recent.length > 5) stats.recent.shift()
+            }, 150)
+        }, SEEK_KICK_AT_MS)
+    }
+    return { noteSegmentSend, onSeeking, stats: () => ({ ...stats, recent: stats.recent.slice() }) }
+})()
+
+// ── 記憶體額度內提高前方緩衝上限（v1.5.1）──────────────────────────────
+// 播放器的前方緩衝目標分三段往上加（getDynamicBuffer）：一般 20 → 40 → 70 秒；4K 依碼率算：
+// 150MB ÷（碼率 × 1.2），限制在 30～70 秒。150MB 是 Chromium 給單一影片 SourceBuffer 的額度，
+// 超過會觸發 QuotaExceeded，播放器之後整支片只留 30 秒——所以不能無腦加大。
+// 1080P 以下碼率低，額度其實容得下兩三分鐘，播放器卻一律停在 70 秒。網路不穩的使用者晚上掉速時，
+// 多出來的緩衝就是不卡的本錢。目標用 80% 額度（120MB）扣掉播放器保留在後方的 20 秒，最多 180 秒。
+// 4K（約 12 Mbps）算出來 45 秒，比播放器自己的 70 還少 → 不動；只往上調，不往下壓。
+// 只在播放器自己已經升到最後一段（≥ 60 秒）後才調：前兩段是它為了起播快刻意壓低的，自動畫質（BOLA）也會參考這個值。
+const BUFFER_BOOST_BUDGET_MB = 120
+const BUFFER_BOOST_BACK_SEC  = 20
+const BUFFER_BOOST_MAX_SEC   = 180
+const BUFFER_BOOST_MIN_STAGE = 60
+const computeBufferBoostTarget = (bitsPerSec) => {
+    const mbps = bitsPerSec / 1e6
+    if (!(mbps > 0)) return 0
+    const sec = BUFFER_BOOST_BUDGET_MB / (mbps / 8 * 1.2) - BUFFER_BOOST_BACK_SEC
+    return Math.min(BUFFER_BOOST_MAX_SEC, Math.floor(sec / 5) * 5)
+}
+// 調高之後切到更高的畫質（例如 1080P → 4K），播放器不一定會自己把上限降回來；用 180 秒去抓 4K 會撞額度。
+// 降回「播放器自己會用的值」：一般是調高前看到的那個值，但不超過 B 站 4K 公式（150MB ÷ 碼率 × 1.2，限 30～70 秒）。
+const playerOwnBufferCap = (bitsPerSec, baseline) => {
+    const mbps = bitsPerSec / 1e6
+    const own = mbps > 0 ? Math.max(30, Math.min(70, 5 * Math.floor(150 / (5 * mbps / 8 * 1.2)))) : 70
+    return Math.min(baseline || 70, own)
+}
+const BufferBoost = (() => {
+    let disabledReason = ''
+    let applied = 0
+    let baseline = 0      // 調高前播放器自己的值，碼率變高時降回用
+    let lastCore = null
+    const stats = { applies: 0, restores: 0 }
+    const setAll = (c, sec, onlyRaise) => {
+        c.setStableBufferTime(sec)
+        const d = c.getCorePlayer()
+        // dash.js 在最高畫質時看的是 bufferTimeAtTopQuality（不是 stableBufferTime），一併調整
+        if (d && typeof d.setBufferTimeAtTopQuality === 'function' && (!onlyRaise || d.getBufferTimeAtTopQuality() < sec)) d.setBufferTimeAtTopQuality(sec)
+        if (d && typeof d.setBufferTimeAtTopQualityLongForm === 'function' && (!onlyRaise || d.getBufferTimeAtTopQualityLongForm() < sec)) d.setBufferTimeAtTopQualityLongForm(sec)
+    }
+    const getCore = () => {
+        try {
+            const p = unsafeWindow.player
+            const c = p && typeof p.__core === 'function' ? p.__core() : null
+            return c && typeof c.getStableBufferTime === 'function' && typeof c.setStableBufferTime === 'function' ? c : null
+        } catch { return null }
+    }
+    // 播放器每個片段到手都會檢查一次；這裡每秒跟著 Watchdog.tick 檢查即可
+    const tick = () => {
+        if (disabled || disabledReason) return
+        const c = getCore()
+        if (!c) return
+        if (c !== lastCore) {
+            lastCore = c
+            applied = 0
+            baseline = 0
+            // 撞到額度：交給播放器自己降到 30 秒，本頁不再調
+            try { c.getCorePlayer().on('quotaExceeded', () => { disabledReason = '撞到記憶體額度（QuotaExceeded），本頁停用'; applied = 0 }) } catch {}
+        }
+        const now = c.getStableBufferTime()
+        const target = computeBufferBoostTarget(currentStreamBitsPerSec)
+        try {
+            // 播放器自己改過（例如切畫質時重設成 20 秒）→ 不再算是我們調的，等它重新升到最後一段再看
+            if (applied && now !== applied) applied = 0
+            // 調高過、碼率又變高（切到更高畫質）→ 先降回播放器自己會用的值，不能等撞額度
+            if (applied && target < applied) {
+                const back = Math.max(target, playerOwnBufferCap(currentStreamBitsPerSec, baseline))
+                if (back < applied) {
+                    setAll(c, back, false)
+                    log('碼率變高（' + (currentStreamBitsPerSec / 1e6).toFixed(1) + ' Mbps），前方緩衝上限 ' + applied + ' → ' + back + ' 秒')
+                    applied = 0
+                    stats.restores++
+                }
+                return
+            }
+            if (!(now >= BUFFER_BOOST_MIN_STAGE) || !(target > now)) return
+            if (!applied) baseline = now
+            setAll(c, target, true)
+            applied = target
+            stats.applies++
+            log('前方緩衝上限 ' + now + ' → ' + target + ' 秒（碼率 ' + (currentStreamBitsPerSec / 1e6).toFixed(1) + ' Mbps，額度內）')
+        } catch {}
+    }
+    const status = () => {
+        const c = getCore()
+        let now = null
+        try { now = c ? c.getStableBufferTime() : null } catch {}
+        return { player: now, applied, target: computeBufferBoostTarget(currentStreamBitsPerSec), applies: stats.applies, restores: stats.restores, disabled: disabledReason }
+    }
+    return { tick, status }
+})()
 
 // ── 推定在台灣不可用的節點：省掉「再確認一次」的那個請求 ──────────────
 // 探測失敗時預設會再呼叫一次 confirmHostReachable() 確認，避免一次瞬間拖動就把
@@ -3098,6 +3230,9 @@ const interceptNetResponse = (function (theWindow) {
                 this._deliverBlockedHttpDns()
                 return
             }
+
+            // v1.5.1：給「拖動後喚醒排程」判斷有沒有片段請求已經發出（見 SeekKick）
+            if (this._originCdn) SeekKick.noteSegmentSend()
 
             // v1.4.0：起播賽跑（見 StartupRace）。主線路是 Akamai 的新片段，先暫緩送出，
             // 同時向 Akamai 與最佳白名單節點各要開頭 256KB，誰先到正式請求就送給誰。
@@ -5345,6 +5480,8 @@ const Watchdog = (() => {
                 inStallEpisode = false
             }
             maxAheadSec = Math.max(maxAheadSec, be - v.currentTime)
+            // v1.5.1：記憶體額度內提高前方緩衝上限（見 BufferBoost）
+            try { BufferBoost.tick() } catch {}
         }
 
         if (!reached && totalBytes >= targetBytes) {
@@ -5627,6 +5764,9 @@ const Watchdog = (() => {
                 // v1.5.0：本頁的緩衝修剪（部分／重建）與最大前方緩衝，換片不歸零
                 bufferTrims:   { partial: trimStats.partial, rebuild: trimStats.rebuild, recent: trimStats.recent.slice() },
                 maxAheadSec:   +maxAheadSec.toFixed(1),
+                // v1.5.1：拖動後喚醒排程、記憶體額度內的緩衝上限
+                seekKick:      SeekKick.stats(),
+                bufferBoost:   BufferBoost.status(),
             }
         },
         noteSeek,
@@ -5729,8 +5869,13 @@ const buildDiagReport = () => {
     section('緩衝（本頁）', () => {
         const s = Watchdog.stats()
         const t = s.bufferTrims
+        const k = s.seekKick, b = s.bufferBoost
         return ['最大前方緩衝 ' + s.maxAheadSec + ' 秒｜播放器修剪緩衝：部分 ' + t.partial + ' 次、重建 ' + t.rebuild + ' 次']
             .concat(t.recent.map(x => JSON.stringify(x)))
+            .concat(['拖動 ' + k.seeks + ' 次：提早喚醒下載 ' + k.kicks + ' 次、本來就已發出請求 ' + k.skippedSent
+                + ' 次、拖到已緩衝處 ' + k.skippedSettled + ' 次' + (k.recent.length ? '｜最近喚醒後第一個請求（ms）：' + k.recent.map(r => r.sentMs === null ? '—' : r.sentMs).join(', ') : ''),
+                '前方緩衝上限：播放器目前 ' + (b.player === null ? '—' : b.player + ' 秒') + '｜依碼率可到 ' + (b.target || '—') + ' 秒'
+                + (b.applied ? '｜已調高到 ' + b.applied + ' 秒（' + b.applies + ' 次）' : '｜未調整') + (b.disabled ? '｜' + b.disabled : '')])
     })
     section('日夜對照（目前網路；晚間 19～24 時 vs 其他時段，平均 Mbps／樣本數）', () => {
         const rows = TimeBuckets.summary()
@@ -6045,6 +6190,7 @@ unsafeWindow.BiliCDN = {
                 : '未跳脫')
         console.log('最大前方緩衝:', s.maxAheadSec + 's', '| 播放器修剪緩衝：部分', s.bufferTrims.partial, '次（照常判定）、重建',
             s.bufferTrims.rebuild, '次（保護期）', s.bufferTrims.recent.length ? s.bufferTrims.recent : '')
+        console.log('拖動後提早喚醒下載:', s.seekKick, '| 前方緩衝上限:', s.bufferBoost)
         console.groupEnd()
         return s
     },
@@ -6378,7 +6524,10 @@ if (typeof GM_registerMenuCommand === 'function') {
             preconnectBatch(seekWarmHosts(), false)
         }
 
-        const scheduleSeekWarmup = () => {
+        const scheduleSeekWarmup = (ev) => {
+            // v1.5.1：SeekKick 自己補發的 seeking（isTrusted=false）不是使用者拖動，不重開保護期
+            if (ev && ev.isTrusted === false) return
+            SeekKick.onSeeking((ev && ev.target) || attached, ev)
             Watchdog.noteSeek()
             bumpSeekGrace()
             warmupSeek()

@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.4.3
+
+### Violentmonkey 點選單功能出現 `(intermediate value)… is not a function`
+
+- 現象：在 Violentmonkey 點腳本選單（顯示診斷資訊、立即測速等），沒有任何反應，擴充功能主控台出現
+  `TypeError: (intermediate value)(intermediate value)(intermediate value) is not a function at Command (injected.js)`。
+  錯誤發生在 Violentmonkey 自己的程式碼，選單的回呼函式根本沒有被呼叫到。
+- 原因：Violentmonkey 會把選單指令送給分頁裡的**每一個 frame**。腳本沒有 `@noframes`，
+  B 站頁面裡符合 `@match` 的 iframe 也會被嘗試注入；在注入沒成功的 frame 裡，
+  Violentmonkey 的 content 層找不到轉送管道（`(realm === CONTENT ? invokeContent : postViaBridge)(…)` 中的 `postViaBridge` 是 undefined），於是丟出這個錯誤。
+  Tampermonkey 不受影響。
+- 修正：加上 `@noframes`，腳本只在最上層頁面執行。這支腳本的改寫、測速、選單本來就只對最上層的播放器有意義。
+- 取捨：別的網站用 `www.bilibili.com/blackboard/…` 內嵌的播放器 iframe 不再被優化（一般內嵌用的 `player.bilibili.com` 本來就不在 `@match` 裡）。
+- 驗證狀態：根因由 Violentmonkey 原始碼與另一支腳本的同類回報推得，**發布時未在 Violentmonkey 實機重現與驗證**。
+
 ## v1.4.2
 
 > 起因是一則回報：B 站預設進到的網址變成 `https://www.bilibili.com/zh-Hant/video/…`，腳本沒有作用，手動刪掉 `zh-Hant/` 才正常。

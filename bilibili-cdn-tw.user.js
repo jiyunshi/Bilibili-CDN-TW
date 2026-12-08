@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      1.4.3
+// @version      1.5.0
 // @description  改善台灣網路觀看 Bilibili 影片時的 CDN 連線穩定度，支援自動切換與卡頓監測
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -59,8 +59,8 @@ var ExcludeHostKeywords = ['cosov']
 // BlockHttpDNS：true = 永遠阻擋；false = 永遠放行；'auto' = 短測 + 評分 + 記憶網路環境
 var BlockHttpDNS = 'auto'
 
-// PreferredVideoCodec：'hevc' = 4K 優先 HEVC（省頻寬），但只在瀏覽器回報硬體解碼
-// （Media Capabilities API 的 powerEfficient）時才優先，判斷不到就維持樂觀優先 HEVC；
+// PreferredVideoCodec：'hevc' = 省頻寬模式：在瀏覽器回報能硬體解碼的編碼裡（Media Capabilities API 的
+// powerEfficient），挑同一個畫質碼率最低的（常常是 AV1 或 HEVC）；判斷不到時 HEVC 樂觀當硬解、AV1 保守當軟解；
 // 'avc' = 最保守，不管硬解與否一律優先 AVC；'auto' = 保留原順序。
 // AV1 只有在瀏覽器明確支援該 representation 時才保留，避免 UI 選 AV1 但播放器實際 fallback 成 AVC。
 var PreferredVideoCodec = 'hevc'
@@ -71,7 +71,7 @@ var BlockWebRTC = true
 
 // ── 版本號 ────────────────────────────────────────────────────────────
 // 單一事實來源：優先讀 Tampermonkey 注入的 GM_info（跟著 @version 走，改版不用四處手動同步）。
-const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.4.3'
+const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.5.0'
 const parseVer = (v) => String(v || '0').split('.').map(n => parseInt(n, 10) || 0)
 const verGte = (a, b) => {
     const A = parseVer(a), B = parseVer(b)
@@ -451,12 +451,11 @@ const throughputSchemaStale = (() => {
     } catch { return false }
 })()
 
-const cdnHealth = (() => {
-    try {
-        const raw = JSON.parse(GM_getValue(CDN_HEALTH_KEY) || '{}')
-        const now = Date.now()
+// v1.5.0：從儲存還原節點紀錄。原本寫在 cdnHealth 的載入 IIFE 裡，抽出來讓「切換網路時改用另一份紀錄」
+// （見 NetScope）走同一套過濾與上限，不另寫一份會漸漸不一致的還原邏輯。
+const parseStoredHealth = (raw, now) => {
         const out = {}
-        Object.entries(raw).forEach(([cdn, h]) => {
+        Object.entries(raw || {}).forEach(([cdn, h]) => {
             if (!cdn || !h || !PREFERRED_CDN_LIST.includes(cdn)) return
             if (knownDeadHosts.has(cdn) || blacklistSet.has(cdn)) return
             if (!h.lastSeen || now - h.lastSeen > CDN_HEALTH_TTL) return
@@ -486,6 +485,10 @@ const cdnHealth = (() => {
             }
         })
         return out
+}
+const cdnHealth = (() => {
+    try {
+        return parseStoredHealth(JSON.parse(GM_getValue(CDN_HEALTH_KEY) || '{}'), Date.now())
     } catch {
         return {}
     }
@@ -523,6 +526,9 @@ const scheduleCdnHealthSave = () => {
     if (cdnHealthSaveTimer) return
     cdnHealthSaveTimer = setTimeout(() => {
         cdnHealthSaveTimer = null
+        // v1.5.0：別的分頁已經偵測到換網路、把共用紀錄換成新網路那份時，本分頁記憶體裡還是舊網路的資料，
+        // 照常合併寫回去就會把舊網路的測速灌進新網路的紀錄。先不寫，改為同步（見 NetScope.canSave）。
+        if (!NetScope.canSave()) return
         try {
             const now = Date.now()
             // 多分頁共用 GM 儲存：先讀回其他分頁可能已寫入的最新資料，逐 CDN 以 lastSeen
@@ -614,6 +620,259 @@ if (PRESUMED_BAD_HOSTS_TW.length) {
         const c = ensureCdnHealth(h)
         if (c) { c.failures = Math.max(c.failures || 0, 1); c.lastSeen = Date.now() }
     })
+}
+
+// ── 依網路分開保存節點紀錄（v1.5.0）────────────────────────────────────
+// 節點紀錄（cdnHealth_v1）只有一份：在家裡量到「香港 05 最快」，帶筆電到公司、開手機熱點或 VPN 之後照樣拿來用，
+// 要等新網路上的樣本慢慢把分數拉回來。HttpDnsAutoPilot 的 networkKey（時區＋語言＋連線類型＋頻寬）分辨不出這種切換
+// （見 hasWhitelistEvidenceFor 上方說明），所以這裡改問 B 站：/x/web-interface/zone 回傳這個連線的國家、地區與 ISP，
+// 換 Wi-Fi、開熱點、開 VPN 時至少有一項會變。實測 2026-12-08：code 0，對 www.bilibili.com 有正確的 CORS 標頭。
+//
+// 換網路時：目前的共用紀錄封存到舊網路名下，改用新網路之前封存的紀錄（沒有就從空白開始重新學）。
+// 只存「國碼｜地區｜ISP」這個字串（不存 IP、經緯度）；診斷報告只顯示它的 6 碼雜湊，不顯示內容。
+// 限制：同一家 ISP、同一地區的兩個網路（例如家裡與公司都是同一家電信）分辨不出來；
+// 長時間開著的分頁每 5 分鐘（有新的播放資訊時）才重新確認一次，這段期間新網路的樣本會先混進舊網路的紀錄。
+// 封存的紀錄還原時一樣套用 CDN_HEALTH_TTL（6 小時沒更新就丟棄），所以真正受惠的是「短時間內來回切換」；
+// 主要目的是不讓別的網路的分數汙染這個網路，而不是長期保存。
+const NET_KEY_STORE   = 'netKey_v1'           // 目前共用的 cdnHealth_v1 屬於哪個網路
+const NET_ARCHIVE_KEY = 'cdnHealthByNet_v1'   // 其他網路封存的 cdnHealth
+const NET_ARCHIVE_MAX = 4
+const NET_ARCHIVE_TTL = 30 * 24 * 60 * 60 * 1000
+const NET_RECHECK_MS  = 5 * 60 * 1000
+const NET_ZONE_URL    = 'https://api.bilibili.com/x/web-interface/zone'
+const shortHash = (s) => {
+    let h = 0x811c9dc5
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 }
+    return h.toString(16).padStart(8, '0').slice(0, 6)
+}
+const readJsonValue = (key) => {
+    try { return JSON.parse(GM_getValue(key) || '{}') || {} } catch { return {} }
+}
+const NetScope = (() => {
+    let tabKey = ''   // 本分頁記憶體裡的 cdnHealth 屬於哪個網路
+    try { tabKey = String(GM_getValue(NET_KEY_STORE) || '') } catch {}
+    let checking = null
+    let lastCheckAt = 0
+    const st = { checks: 0, switches: 0, synced: 0, last: '尚未確認' }
+
+    const keyFromZone = (d) => {
+        if (!d || !d.isp) return ''
+        return [d.country_code || d.country || '', d.province || '', d.isp].join('|')
+    }
+    const replaceHealth = (raw) => {
+        const fresh = parseStoredHealth(raw, Date.now())
+        Object.keys(cdnHealth).forEach(k => delete cdnHealth[k])
+        Object.assign(cdnHealth, fresh)
+        lastChosenCdn = null
+    }
+    const pruneArchive = (archive) => {
+        const now = Date.now()
+        const keep = Object.entries(archive)
+            .filter(([, v]) => v && v.at && now - v.at < NET_ARCHIVE_TTL)
+            .sort((a, b) => b[1].at - a[1].at)
+            .slice(0, NET_ARCHIVE_MAX)
+        return Object.fromEntries(keep)
+    }
+    const adopt = (key, reason) => {
+        let marker = ''
+        try { marker = String(GM_getValue(NET_KEY_STORE) || '') } catch {}
+        if (!marker) {
+            // 第一次記錄：現有紀錄視為就是這個網路的
+            try { GM_setValue(NET_KEY_STORE, key) } catch {}
+            tabKey = key
+            st.last = '首次記錄網路'
+            return 'first'
+        }
+        if (marker === key) {
+            if (tabKey && tabKey !== key) {
+                // 別的分頁已經切換過了：共用紀錄已是這個網路的，重新讀進記憶體即可
+                replaceHealth(readJsonValue(CDN_HEALTH_KEY))
+                st.synced++
+                st.last = '同步其他分頁已切換的網路'
+                tabKey = key
+                return 'synced'
+            }
+            tabKey = key
+            st.last = '網路未變'
+            return 'same'
+        }
+        const archive = readJsonValue(NET_ARCHIVE_KEY)
+        const current = readJsonValue(CDN_HEALTH_KEY)
+        if (Object.keys(current).length) archive[marker] = { at: Date.now(), health: current }
+        const restored = (archive[key] && archive[key].health) || {}
+        delete archive[key]
+        try {
+            GM_setValue(CDN_HEALTH_KEY, JSON.stringify(restored))
+            GM_setValue(NET_ARCHIVE_KEY, JSON.stringify(pruneArchive(archive)))
+            GM_setValue(NET_KEY_STORE, key)
+        } catch {}
+        tabKey = key
+        replaceHealth(restored)
+        // 延遲探測的排序快取也是舊網路量的
+        try { GM_deleteValue(PROBE_CACHE_KEY) } catch {}
+        st.switches++
+        st.last = '偵測到換網路（' + reason + '），改用這個網路的紀錄（' + Object.keys(cdnHealth).length + ' 個節點）'
+        log('[網路] ' + st.last)
+        try { RescueStats.bump('netSwitches') } catch {}
+        try { promoteBestCdnNow() } catch {}
+        return 'switched'
+    }
+    const check = (reason) => {
+        if (checking) return checking
+        lastCheckAt = Date.now()
+        st.checks++
+        checking = interceptNetResponse.rawFetch(NET_ZONE_URL, {
+            method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
+        }).then(r => r.json()).then(j => {
+            const key = j && j.code === 0 ? keyFromZone(j.data) : ''
+            if (!key) { st.last = '無法取得網路資訊（code ' + (j && j.code) + '）'; return 'unknown' }
+            return adopt(key, reason || '')
+        }).catch(e => {
+            st.last = '無法取得網路資訊（' + ((e && e.message) || e) + '）'
+            return 'error'
+        }).then(r => { checking = null; return r })
+        return checking
+    }
+    return {
+        check,
+        maybeRecheck: (reason) => { if (Date.now() - lastCheckAt >= NET_RECHECK_MS) check(reason) },
+        // 共用紀錄已經屬於別的網路時不准寫回，並觸發一次確認（多半是別的分頁先偵測到換網路）
+        canSave: () => {
+            let marker = ''
+            try { marker = String(GM_getValue(NET_KEY_STORE) || '') } catch {}
+            if (!marker || !tabKey || marker === tabKey) return true
+            check('其他分頁已切換網路')
+            return false
+        },
+        id: () => (tabKey ? shortHash(tabKey) : ''),
+        status: () => Object.assign({ id: tabKey ? shortHash(tabKey) : '（未確認）',
+            archived: Object.keys(readJsonValue(NET_ARCHIVE_KEY)).length }, st),
+        reset: () => { try { GM_deleteValue(NET_ARCHIVE_KEY) } catch {} },
+    }
+})()
+
+// ── 晚間尖峰時段（v1.5.0）──────────────────────────────────────────────
+// 台灣的國際線路晚上最容易壅塞。下面兩個統計（各節點日夜速度、累計卡頓）都分「晚間 19～24 時」與「其他時段」，
+// 用來回答「同一個節點晚上會不會慢很多、值不值得依時段分開計分」——先收集數據，不影響選路。
+const isPeakHour = (d) => (d || new Date()).getHours() >= 19
+
+// 各節點日夜速度（依網路分開）。cdnHealth 6 小時沒更新就丟棄，撐不到日夜對照，所以另外存、保留 14 天。
+const TIME_BUCKET_KEY = 'cdnTimeBuckets_v1'
+const TIME_BUCKET_TTL = 14 * 24 * 60 * 60 * 1000
+const TIME_BUCKET_CAP = 200   // 單一時段樣本數上限，超過就整體減半（讓舊資料慢慢淡出）
+const TimeBuckets = (() => {
+    const pending = {}   // netId -> host -> { p: [sum, n], o: [sum, n] }
+    let timer = null
+    const note = (cdn, mbps) => {
+        if (!cdn || !(mbps > 0) || !Number.isFinite(mbps)) return
+        const net = NetScope.id() || 'default'
+        const slot = isPeakHour() ? 'p' : 'o'
+        if (!pending[net]) pending[net] = {}
+        if (!pending[net][cdn]) pending[net][cdn] = { p: [0, 0], o: [0, 0] }
+        pending[net][cdn][slot][0] += mbps
+        pending[net][cdn][slot][1] += 1
+        if (!timer) timer = setTimeout(flush, 5000)
+    }
+    const merged = () => {
+        const stored = readJsonValue(TIME_BUCKET_KEY)
+        const now = Date.now()
+        Object.keys(pending).forEach(net => {
+            if (!stored[net]) stored[net] = {}
+            Object.keys(pending[net]).forEach(cdn => {
+                const add = pending[net][cdn]
+                const e = stored[net][cdn] || { p: [0, 0], o: [0, 0], at: 0 }
+                ;['p', 'o'].forEach(s => {
+                    e[s] = [(+e[s][0] || 0) + add[s][0], (+e[s][1] || 0) + add[s][1]]
+                    if (e[s][1] > TIME_BUCKET_CAP) e[s] = [e[s][0] / 2, e[s][1] / 2]
+                })
+                e.at = now
+                stored[net][cdn] = e
+            })
+        })
+        Object.keys(stored).forEach(net => {
+            Object.keys(stored[net] || {}).forEach(cdn => {
+                if (!stored[net][cdn] || now - (stored[net][cdn].at || 0) > TIME_BUCKET_TTL) delete stored[net][cdn]
+            })
+            if (!Object.keys(stored[net] || {}).length) delete stored[net]
+        })
+        return stored
+    }
+    const flush = () => {
+        if (timer) { clearTimeout(timer); timer = null }
+        if (!Object.keys(pending).length) return
+        const out = merged()
+        try { GM_setValue(TIME_BUCKET_KEY, JSON.stringify(out)) } catch {}
+        Object.keys(pending).forEach(k => delete pending[k])
+    }
+    // 目前網路的對照表：[{ host, peak: {mbps, n}, off: {mbps, n} }]
+    const summary = () => {
+        const net = NetScope.id() || 'default'
+        const rows = merged()[net] || {}
+        const avg = (b) => ({ mbps: b[1] ? +(b[0] / b[1]).toFixed(1) : 0, n: Math.round(b[1]) })
+        return Object.entries(rows).map(([host, e]) => ({ host, peak: avg(e.p), off: avg(e.o) }))
+            .sort((a, b) => (b.peak.n + b.off.n) - (a.peak.n + a.off.n))
+    }
+    return { note, flush, summary }
+})()
+
+// ── 累計播放品質與救援紀錄（v1.5.0）────────────────────────────────────
+// 補發、懲罰、測速等紀錄原本都只存在當頁記憶體（最近 10 筆），重整就不見；救援機制在實際網路上到底觸發多少次、
+// 有沒有用，只能靠模擬器。這裡跨分頁、跨工作階段累計，並記錄使用者真正感受到的卡頓：
+// 正在播（沒暫停）、不是剛拖時間軸、播放器在等資料（readyState < 3）的秒數與次數，分晚間與其他時段。
+// 各分頁先累積在記憶體，定時以「讀回、加上增量、寫回」的方式合併（不是覆寫），多分頁不會互相蓋掉。
+const RESCUE_STATS_KEY = 'rescueStats_v1'
+const RescueStats = (() => {
+    const pending = {}
+    let timer = null
+    const flush = () => {
+        if (timer) { clearTimeout(timer); timer = null }
+        if (!Object.keys(pending).length) return
+        const stored = readJsonValue(RESCUE_STATS_KEY)
+        if (!stored.since) stored.since = Date.now()
+        Object.keys(pending).forEach(k => { stored[k] = (+stored[k] || 0) + pending[k]; delete pending[k] })
+        try { GM_setValue(RESCUE_STATS_KEY, JSON.stringify(stored)) } catch {}
+    }
+    const bump = (key, n) => {
+        const add = n === undefined ? 1 : n
+        if (!(add > 0)) return
+        pending[key] = (pending[key] || 0) + add
+        if (!timer) timer = setTimeout(flush, 10000)
+    }
+    const get = () => {
+        const stored = readJsonValue(RESCUE_STATS_KEY)
+        const out = Object.assign({}, stored)
+        Object.keys(pending).forEach(k => { out[k] = (+out[k] || 0) + pending[k] })
+        if (!out.since && Object.keys(pending).length) out.since = Date.now()
+        return out
+    }
+    return { bump, flush, get }
+})()
+const formatRescueStats = () => {
+    const s = RescueStats.get()
+    if (!s.since) return ['（尚無資料）']
+    const hrs = (sec) => (sec / 3600).toFixed(1)
+    const perHour = (stall, watch) => (watch >= 600 ? (stall / (watch / 3600)).toFixed(1) + ' 秒／小時' : '（觀看不足 10 分鐘）')
+    const watch = (+s.watchOff || 0) + (+s.watchPeak || 0)
+    const stall = (+s.stallOff || 0) + (+s.stallPeak || 0)
+    return [
+        '自 ' + new Date(s.since).toLocaleDateString() + ' 起累計，觀看 ' + hrs(watch) + ' 小時（晚間 ' + hrs(+s.watchPeak || 0) + ' 小時）',
+        '卡頓 ' + (+s.stallEvents || 0) + ' 次、共 ' + Math.round(stall) + ' 秒；平均 ' + perHour(stall, watch)
+            + '｜晚間 ' + perHour(+s.stallPeak || 0, +s.watchPeak || 0) + '｜其他時段 ' + perHour(+s.stallOff || 0, +s.watchOff || 0),
+        '救援：慢片段補發 ' + (+s.hedges || 0) + '、停滯懲罰 ' + (+s.penalties || 0) + '、換節點 ' + (+s.switches || 0)
+            + '、斷路器跳脫 ' + (+s.breakerTrips || 0) + '、換網路 ' + (+s.netSwitches || 0),
+        '緩衝修剪：部分修剪 ' + (+s.trimPartial || 0) + ' 次（不暫停判定）、重建 ' + (+s.trimRebuild || 0) + ' 次（暫停判定）',
+    ]
+}
+
+// ── 播放器清掉前方緩衝的兩種情況（v1.5.0）──────────────────────────────
+// 沒有拖時間軸、緩衝終點卻往回掉時，舊版一律當成「播放器重建媒體來源」開 5～8 秒保護期（不判定卡住、不測速、不補發）。
+// 但 4K 播放中也看得到「80 秒修剪到 45 秒」這種部分修剪（v1.4.1、v1.4.2 實機），前方還有幾十秒緩衝，
+// 根本不會卡，開保護期只會讓測速排程被延後、慢片段補發停手。
+// 改成看修剪後的前方緩衝：還有 TRIM_KEEP_AHEAD_SEC 以上 = 部分修剪，不開保護期；不到 = 重建，照舊開保護期。
+const TRIM_KEEP_AHEAD_SEC = 10
+const classifyBufferDrop = (prevEnd, be, ct) => {
+    if (!(prevEnd > 0) || !(be < prevEnd - 1)) return 'none'
+    return (be - ct) >= TRIM_KEEP_AHEAD_SEC ? 'partial' : 'rebuild'
 }
 
 // ── 推定在台灣不可用的節點：省掉「再確認一次」的那個請求 ──────────────
@@ -735,6 +994,8 @@ const recordCdnThroughput = (cdn, bytes, durationMs, playbackRate, skipAkamaiChe
         h.varMbps = 0
     }
     h.samples++
+    // v1.5.0：日夜對照只收通過最小門檻的樣本（跟 ewmaMbps 同一個標準），見 TimeBuckets
+    try { TimeBuckets.note(cdn, mbps) } catch {}
     // 走到這裡代表已經通過最小樣本門檻（見上），所以不必再判一次大小。
     // 用真實 playbackRate 計算需求；倍速時 required 等比例放大
     const required = getRequiredStreamMbps(playbackRate, 'steady')
@@ -2304,6 +2565,8 @@ const pickStreamUrls = (item, isDash) => {
 // 退路是：完全不通 → 播放器立刻切 Akamai backup；只是慢 → 開播賽馬約 2 秒內更新紀錄，影響只限那一支片。
 // 沒有拿 HttpDnsAutoPilot 的 networkKey 來作廢證據：它由時區、語言、連線類型、四捨五入後的頻寬組成，
 // 同一台電腦換 Wi-Fi 或開 VPN 時通常完全不變，分辨不出網路換了。
+// v1.5.0：換網路改由 NetScope 處理（問 B 站這個連線的國家／地區／ISP），偵測到就整份換成新網路的紀錄，
+// 這裡讀到的 cdnHealth 已經是目前網路的，「帶筆電出門、開 VPN」的舊證據問題大致解決（同 ISP 同地區除外）。
 const WHITELIST_EVIDENCE_HALFLIFE_MS = 24 * 60 * 60 * 1000
 const WHITELIST_EVIDENCE_MIN_SAMPLES = 2
 const WHITELIST_PRIMARY_MARGIN = 3
@@ -2504,15 +2767,44 @@ const normalizeDashCodecPreference = (dash) => {
         byQuality.get(quality).items.push({ item, originalIndex })
     })
 
+    // v1.5.0：'hevc' 模式改成「能硬解的編碼裡，挑這個畫質碼率最低的」。舊版寫死 HEVC > AVC > AV1，
+    // 但同一個畫質 B 站的 AV1 常常比 HEVC 更小，而這個模式的目的本來就是省頻寬（跨境線路的瓶頸就是頻寬）。
+    // 硬解判斷：AVC 一律視為可硬解；HEVC 沒有探測結果時照舊樂觀當硬解（維持舊行為）；
+    // AV1 沒有探測結果時保守當軟解——沒有 AV1 硬解的電腦還很多，猜錯的代價是 CPU 吃滿掉幀。
+    // 碼率差不到 5% 不換（差距在誤差內，維持原本的編碼順序）。
+    const BANDWIDTH_PREFER_MARGIN = 0.95
+    const isHwDecodable = (item) => {
+        const kind = normalizeCodecName(item)
+        if (kind === 'avc') return true
+        if (kind !== 'hevc' && kind !== 'av1') return false
+        const heightKey = ((item && item.height) || 0) >= 2160 ? 2160 : 1080
+        const cap = codecCapability.get(kind + '-' + heightKey)
+        if (!cap) return kind === 'hevc'
+        return cap.supported !== false && cap.powerEfficient !== false
+    }
+    const bandwidthOf = (item) => +(item && (item.bandwidth || item.bandWidth)) || 0
+    const compareEntries = (a, b) => {
+        if (PreferredVideoCodec === 'hevc') {
+            const ha = isHwDecodable(a.item), hb = isHwDecodable(b.item)
+            if (ha !== hb) return ha ? -1 : 1
+            if (ha && hb) {
+                const ba = bandwidthOf(a.item), bb = bandwidthOf(b.item)
+                if (ba > 0 && bb > 0) {
+                    if (ba < bb * BANDWIDTH_PREFER_MARGIN) return -1
+                    if (bb < ba * BANDWIDTH_PREFER_MARGIN) return 1
+                }
+            }
+        }
+        const rankDiff = codecRank(a.item) - codecRank(b.item)
+        return rankDiff || (a.originalIndex - b.originalIndex)
+    }
+
     const normalized = []
     groups.forEach(group => {
         let entries = group.items
         const supported = entries.filter(entry => canPlayDashVideoItem(entry.item))
         if (supported.length) entries = supported
-        entries.sort((a, b) => {
-            const rankDiff = codecRank(a.item) - codecRank(b.item)
-            return rankDiff || (a.originalIndex - b.originalIndex)
-        })
+        entries.sort(compareEntries)
         entries.forEach(entry => normalized.push(entry.item))
     })
 
@@ -3805,6 +4097,104 @@ const probeCdnThroughput = (cdn, sampleUrl, probeBytes, externalSignal) => new P
     })
 })
 
+// ── 分流下載實驗（v1.5.0，BiliCDN.splitTest()）──────────────────────────
+// 想法：4K 在非香港網路上的瓶頸常是「單一節點、單一連線」的跨境速度，不是使用者的總頻寬。
+// 若同一段資料拆成兩半、同時向兩個不同機房的節點要，完成時間可能接近減半。真的要接進播放器得模擬整個 XHR
+// （事件順序、進度、錯誤處理），工程量大、風險高——先用這個實驗量「到底有沒有快」，數據好看再決定要不要做。
+// 量法：同一條串流、隨機位置，比較「最佳節點下載 2MB」與「最佳節點＋另一個機房的節點各下載 1MB（同時）」
+// 的完成時間（含 TTFB，跟播放器實際感受一致）。共 3 輪、先後順序輪流，減少「先測的人幫後測的人暖 CDN 快取」的偏差。
+// 不寫入任何節點紀錄（純量測，不影響選路）。會額外下載約 12MB，建議暫停影片再跑。
+const SPLIT_TEST_BYTES      = 2 * 1024 * 1024
+const SPLIT_TEST_ROUNDS     = 3
+const SPLIT_TEST_TIMEOUT_MS = 15000
+let lastSplitTest = null
+let splitTestRunning = false
+const timedRangeFetch = (host, url, start, len) => new Promise((resolve) => {
+    const target = replaceUrlHost(url, host)
+    if (!target) return resolve(null)
+    const ctrl = new AbortController()
+    const to = setTimeout(() => { try { ctrl.abort() } catch {} }, SPLIT_TEST_TIMEOUT_MS)
+    const t0 = performance.now()
+    let bytes = 0
+    const done = (r) => { clearTimeout(to); try { ctrl.abort() } catch {}; resolve(r) }
+    interceptNetResponse.rawFetch(target, {
+        method: 'GET',
+        headers: { Range: 'bytes=' + start + '-' + (start + len - 1) },
+        mode: 'cors', credentials: 'omit', cache: 'no-store', signal: ctrl.signal,
+        referrerPolicy: 'strict-origin-when-cross-origin',
+    }).then(resp => {
+        try { learnStreamSizeFromContentRange(url, resp && resp.headers && resp.headers.get('content-range')) } catch {}
+        if (!resp || (resp.status !== 206 && !resp.ok)) return done(null)
+        const reader = resp.body && resp.body.getReader ? resp.body.getReader() : null
+        if (!reader) return done(null)
+        const pump = () => reader.read().then(({ done: rdone, value }) => {
+            if (value) bytes += value.length
+            if (rdone || bytes >= len) return done(bytes > 0 ? { host, bytes, ms: performance.now() - t0 } : null)
+            pump()
+        }).catch(() => done(null))
+        pump()
+    }).catch(() => done(null))
+})
+const median = (arr) => {
+    const s = arr.slice().sort((a, b) => a - b)
+    if (!s.length) return 0
+    return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2
+}
+const runSplitTest = async () => {
+    const url = lastSampleSegmentUrl
+    if (!url || !isBiliVideoUrl(url) || isHostLockedStream(url)) return { error: '尚無可換節點的片段樣本，請先播放影片數秒' }
+    if (bakeoffRunning || splitTestRunning) return { error: '測速進行中，請稍後再試' }
+    const list = getHealthyCdnList(STARTUP_PICK).map(c => c.cdn || c).filter(h => h && !h.endsWith('.akamaized.net'))
+    // 第二個節點取分數第二名，不限定不同機房：分流比的是速度。最初限定不同機房（沿用 backup 的多樣性考量），
+    // 2026-12-08 實機：香港三台同屬一個機房，於是選到 alib（11 Mbps、延遲 654ms），平均切一半時完成時間被慢的那半拖住，
+    // 量出 0.51 倍——那量到的是「選錯第二個節點」，不是分流本身。
+    // 同日第二次實機：第二名 aliov 正被暫時避開（表現差），三輪的分流半段全部失敗。所以候選要排除暫時避開／表現差的，
+    // 某一輪分流失敗就換下一個候選重試那一輪。
+    const a = list[0]
+    const partners = list.filter(h => h !== a && !isCdnSoftBlocked(h) && !isCdnStronglyBad(h))
+    if (!a || !partners.length) return { error: '可用節點不足兩個' }
+    let pIdx = 0
+    splitTestRunning = true
+    try {
+        // 不知道檔案多大就先用 1 個位元組的請求問出來，之後才能每輪抽不同位置
+        if (!streamSizeHint.get(streamPathKey(url))) await timedRangeFetch(a, url, 0, 1)
+        const half = SPLIT_TEST_BYTES / 2
+        const rounds = []
+        for (let i = 0; i < SPLIT_TEST_ROUNDS; i++) {
+            const offSingle = pickProbeOffset(url, SPLIT_TEST_BYTES)
+            const offSplit  = pickProbeOffset(url, SPLIT_TEST_BYTES)
+            const single = () => timedRangeFetch(a, url, offSingle, SPLIT_TEST_BYTES)
+            const splitOnce = async (b) => {
+                const t0 = performance.now()
+                const [p, q] = await Promise.all([timedRangeFetch(a, url, offSplit, half), timedRangeFetch(b, url, offSplit + half, half)])
+                return p && q ? { ms: performance.now() - t0, parts: [p.ms, q.ms], partner: b } : null
+            }
+            const split = async () => {
+                let r = await splitOnce(partners[pIdx])
+                while (!r && pIdx + 1 < partners.length) { pIdx++; r = await splitOnce(partners[pIdx]) }
+                return r
+            }
+            let s, d
+            if (i % 2 === 0) { s = await single(); d = await split() } else { d = await split(); s = await single() }
+            rounds.push({ singleMs: s ? Math.round(s.ms) : null, splitMs: d ? Math.round(d.ms) : null,
+                partsMs: d ? d.parts.map(Math.round) : null, partner: d ? d.partner.split('.')[0] : null,
+                sameOffset: offSingle === offSplit })
+        }
+        const good = rounds.filter(r => r.singleMs && r.splitMs)
+        const toMbps = (ms) => (ms > 0 ? +((SPLIT_TEST_BYTES * 8) / ms / 1000).toFixed(1) : 0)
+        const ms1 = median(good.map(r => r.singleMs)), ms2 = median(good.map(r => r.splitMs))
+        lastSplitTest = {
+            at: Date.now(), hosts: [a.split('.')[0], partners[pIdx].split('.')[0]], bytesMB: SPLIT_TEST_BYTES / 1048576,
+            rounds, valid: good.length,
+            singleMbps: toMbps(ms1), splitMbps: toMbps(ms2),
+            speedup: ms1 && ms2 ? +(ms1 / ms2).toFixed(2) : null,
+        }
+        return lastSplitTest
+    } finally {
+        splitTestRunning = false
+    }
+}
+
 // v1.3.6：測速「完全沒有回應」的節點排到後面，連續兩次就暫時隔離。
 // 2026-10-25 實機：開播賽馬裡 ali 兩次都撐滿 THRPT_PROBE_TIMEOUT（3 秒）、一個位元組都沒收到（status 0）。
 // 逾時不產生樣本，於是它永遠是「還沒測過」：每一輪都會被排進候選、每一輪都賠掉 3 秒，
@@ -4497,6 +4887,9 @@ const Watchdog = (() => {
     // 太早判定反而白白觸發一次換節點（重新 DNS/TCP/TLS 又更慢）。高碼率多給一點餘裕。
     const STARTUP_GRACE_MS       = 3000
     const STARTUP_GRACE_MS_HIGH  = 5000
+    // v1.5.0：卡頓後的 4K 測速延到新節點把緩衝補回這麼多秒、或最多等這麼久（見 switchCdn）
+    const STALL_BAKEOFF_MIN_AHEAD_SEC = 4
+    const STALL_BAKEOFF_MAX_WAIT_MS   = 4000
 
     let totalBytes        = 0
     let lastBufferedEnd   = 0
@@ -4562,6 +4955,11 @@ const Watchdog = (() => {
     // buffered.end 也還沒開始動。不給寬限的話會出現使用者 log 裡那種
     // 「賽馬切到 cos → 下一個 tick 就懲罰 cos」的荒謬序列 —— 新節點根本還沒機會表現。
     let switchGraceUntil  = 0
+    // v1.5.0：播放器清掉前方緩衝的統計（見 classifyBufferDrop），以及本頁觀察到的最大前方緩衝。
+    // 後者用來評估「腳本自己預取」值不值得做：播放器若本來就維持很深的緩衝，預取的效益就很小。
+    const trimStats = { partial: 0, rebuild: 0, recent: [] }
+    let maxAheadSec       = 0
+    let inStallEpisode    = false   // 累計卡頓用：這一段等待是不是已經計過一次
     let reached           = false
     // v1.3.6：「這一段」的緩衝進度，給面板與 BiliCDN.buf() 顯示用。換片或切換畫質時重新起算。
     // 跟 totalBytes / reached 分開，是因為後兩者是 HTTPDNS AutoPilot 的評分輸入（getWatchdogSample、
@@ -4661,6 +5059,7 @@ const Watchdog = (() => {
         }
         try { promoteBestCdnNow() } catch {}
         const ok = oldest.xhr._forceTimeout ? oldest.xhr._forceTimeout(elapsed) : false
+        if (!forced) RescueStats.bump('hedges')
         recentHedges.push({ at: new Date().toLocaleTimeString(), host: host.split('.')[0], elapsedMs: elapsed,
             loadedKB: Math.round(oldest.loaded / 1024), totalKB: Math.round(oldest.total / 1024),
             estRemainingMs: Number.isFinite(remainingMs) ? Math.round(remainingMs) : null,
@@ -4757,6 +5156,7 @@ const Watchdog = (() => {
     }
 
     const notePenalty = (reason, target) => {
+        RescueStats.bump('penalties')
         recentPenalties.push(Object.assign({ at: new Date().toLocaleTimeString(), reason, target: String(target).split('.')[0],
             blocker: getBlockingHost() ? getBlockingHost().split('.')[0] : null }, lastStallContext || {}))
         if (recentPenalties.length > 10) recentPenalties.shift()
@@ -4775,6 +5175,7 @@ const Watchdog = (() => {
         if (switchTimes.length >= SWITCH_BURST_MAX) {
             switchBreakerUntil = nowSw + SWITCH_BREAKER_MS
             switchTimes = []
+            RescueStats.bump('breakerTrips')
             const retracted = retractBurstPenalties()
             log('[Watchdog] ' + Math.round(SWITCH_BURST_WINDOW / 1000) + ' 秒內已切換 '
                 + SWITCH_BURST_MAX + ' 次仍未改善，判定瓶頸不在節點'
@@ -4786,6 +5187,7 @@ const Watchdog = (() => {
         switchTimes.push(nowSw)
         lastSwitchAt = nowSw
         sessionSwitchCount++
+        RescueStats.bump('switches')
         // 換完之後給新連線一段 slow-start 寬限，別讓下一個 tick 立刻又判它有罪。
         noteCdnSwitched()
 
@@ -4861,11 +5263,27 @@ const Watchdog = (() => {
             }, 10000)
         }
         scheduleDelayedReorder(2)
-        // 4K：卡頓多半是節點速度不夠，立刻實測各節點下載速度，確保切到真的夠快的節點
+        // 4K：卡頓多半是節點速度不夠，實測各節點下載速度，確保之後選到真的夠快的節點。
         // Watchdog 已經判定停滯才會走到這裡，不能被「現用節點目前還算快」的捷徑擋掉。
+        // v1.5.0（稽核 #12）：不再立刻測。這一刻緩衝是空的，剛換上的節點正要把緩衝補起來，
+        // 測速同時向 1～4 個節點各要 384～768KB，等於在頻寬最缺的時候跟播放器搶頻寬。
+        // 換過去的節點本來就是依分數選的，測速只是讓之後的選擇更準，晚幾秒結果一樣。
+        // 等前方緩衝回到 STALL_BAKEOFF_MIN_AHEAD_SEC、或最多 STALL_BAKEOFF_MAX_WAIT_MS 就測；換片了就放棄。
         if (currentStreamBitsPerSec / 1e6 >= 12 && lastSampleSegmentUrl) {
             forceNextBakeoff = true   // 只放行本分頁這一次，不歸零共用時間戳（會連帶解除其他分頁的冷卻）
-            runThroughputBakeoff(lastSampleSegmentUrl, false).catch(() => {})
+            const waitFrom  = Date.now()
+            const waitEpoch = bakeoffEpoch
+            const waitThenBakeoff = () => {
+                if (waitEpoch !== bakeoffEpoch) return
+                const vNow = getVideo()
+                const ahead = vNow ? Math.max(0, bufferedEnd(vNow) - vNow.currentTime) : Infinity
+                if (ahead < STALL_BAKEOFF_MIN_AHEAD_SEC && Date.now() - waitFrom < STALL_BAKEOFF_MAX_WAIT_MS) {
+                    setTimeout(waitThenBakeoff, 500)
+                    return
+                }
+                runThroughputBakeoff(lastSampleSegmentUrl, false, false, '卡頓後重測').catch(() => {})
+            }
+            setTimeout(waitThenBakeoff, 500)
         }
         // 不 nudge currentTime：跟 bili player 內建 Stuck:Rescue 搶會 buffer 抖動
         // 軟封鎖 + 下次 segment 走攔截層改 host 就夠
@@ -4912,6 +5330,23 @@ const Watchdog = (() => {
         latestPlaybackRate = playRate
         const targetBytes = getBufferTargetBytes(playRate)
 
+        // v1.5.0：累計觀看與卡頓（見 RescueStats）。要放在下面所有「這一輪不判定」的提早 return 之前，
+        // 否則保護期、暖機期間的時間會漏算。卡頓只算使用者真的看著轉圈的時間：正在播、不是剛拖時間軸、
+        // 已經開始播過（排除起播載入）、播放器在等資料。背景分頁長時間沒 tick 的情況上面已經先 return，不會一次灌進好幾分鐘。
+        if (!v.paused && !v.ended) {
+            const dt = Math.min(sinceLast, TICK_MS * 3) / 1000
+            const peak = isPeakHour()
+            RescueStats.bump(peak ? 'watchPeak' : 'watchOff', dt)
+            const waitingNow = !v.seeking && v.readyState < 3 && v.currentTime > 0.5 && !inSeekGrace()
+            if (waitingNow) {
+                RescueStats.bump(peak ? 'stallPeak' : 'stallOff', dt)
+                if (!inStallEpisode) { inStallEpisode = true; RescueStats.bump('stallEvents') }
+            } else {
+                inStallEpisode = false
+            }
+            maxAheadSec = Math.max(maxAheadSec, be - v.currentTime)
+        }
+
         if (!reached && totalBytes >= targetBytes) {
             reached = true
             HttpDnsAutoPilot.onTargetReached(getWatchdogSample())
@@ -4940,10 +5375,25 @@ const Watchdog = (() => {
         // 歸零、readyState 掉到 0）。這段重新填充跟節點無關，但「緩衝見底、終點不動」正好符合停滯判定 ——
         // 同一段時間裡香港 03、香港 05、aliov 都因此被記「buffered 停滯」，選路一路退到慢節點。
         // 正常播放時 buffered.end 只會前進（MSE 回收的是播放位置之前的資料），所以往回掉就是清緩衝的訊號。
-        else if (!v.seeking && lastBufferedEnd > 0 && be < lastBufferedEnd - 1) {
-            noteSeek()
-            log('[Watchdog] 播放器清除了前方緩衝（' + lastBufferedEnd.toFixed(1) + 's → ' + be.toFixed(1)
-                + 's，多半是切換音軌／畫質），重新填充期間不判定停滯')
+        // v1.5.0：分成兩種（見 classifyBufferDrop）。前方還有 TRIM_KEEP_AHEAD_SEC 以上的部分修剪不會卡，
+        // 不開保護期（保護期會讓測速排程延後、慢片段補發停手）；只剩一點或歸零才是重建，照舊開保護期。
+        else if (!v.seeking) {
+            const dropKind = classifyBufferDrop(lastBufferedEnd, be, ct)
+            if (dropKind !== 'none') {
+                trimStats[dropKind]++
+                trimStats.recent.push({ at: new Date().toLocaleTimeString(), kind: dropKind,
+                    from: +lastBufferedEnd.toFixed(1), to: +be.toFixed(1), aheadAfter: +Math.max(0, be - ct).toFixed(1) })
+                if (trimStats.recent.length > 5) trimStats.recent.shift()
+                RescueStats.bump(dropKind === 'partial' ? 'trimPartial' : 'trimRebuild')
+                if (dropKind === 'rebuild') {
+                    noteSeek()
+                    log('[Watchdog] 播放器清除了前方緩衝（' + lastBufferedEnd.toFixed(1) + 's → ' + be.toFixed(1)
+                        + 's，多半是切換音軌／畫質），重新填充期間不判定停滯')
+                } else {
+                    log('[Watchdog] 播放器修剪了前方緩衝（' + lastBufferedEnd.toFixed(1) + 's → ' + be.toFixed(1)
+                        + 's），前方仍有 ' + (be - ct).toFixed(1) + ' 秒，照常判定')
+                }
+            }
         }
 
         if (playerNudge) {
@@ -5126,6 +5576,7 @@ const Watchdog = (() => {
             sessionSwitchCount = 0; sessionStallCount = 0; sessionHardFailCount = 0; lastSegmentCdn = null
             switchTimes = []; switchBreakerUntil = 0; burstPunished = []; switchGraceUntil = 0
             cachedVideo = null
+            inStallEpisode = false
             Object.keys(perCdnBytes).forEach(k => delete perCdnBytes[k])
             inflightSegs.clear()
         },
@@ -5173,6 +5624,9 @@ const Watchdog = (() => {
                 switchCount:   sessionSwitchCount,
                 stallCount:    sessionStallCount,
                 breakerSec:    Math.max(0, Math.round((switchBreakerUntil - Date.now()) / 1000)),
+                // v1.5.0：本頁的緩衝修剪（部分／重建）與最大前方緩衝，換片不歸零
+                bufferTrims:   { partial: trimStats.partial, rebuild: trimStats.rebuild, recent: trimStats.recent.slice() },
+                maxAheadSec:   +maxAheadSec.toFixed(1),
             }
         },
         noteSeek,
@@ -5265,6 +5719,33 @@ const buildDiagReport = () => {
         return [Math.round((Date.now() - st.at) / 1000) + ' 秒前，' + st.outcome + (st.reason ? '（' + st.reason + '）' : '')
             + '，量了 ' + st.measured + ' 個節點 → ' + (short(st.host) || '—')]
     })
+    // v1.5.0：網路只顯示雜湊（不顯示 ISP、地區），足以判斷「兩份報告是不是同一個網路」
+    section('網路', () => {
+        const n = NetScope.status()
+        return ['網路代號 ' + n.id + '｜本頁確認 ' + n.checks + ' 次、切換 ' + n.switches + ' 次、同步 ' + n.synced
+            + ' 次｜封存其他網路 ' + n.archived + ' 份', '最近結果：' + n.last]
+    })
+    section('累計播放品質（跨分頁、跨工作階段）', () => formatRescueStats())
+    section('緩衝（本頁）', () => {
+        const s = Watchdog.stats()
+        const t = s.bufferTrims
+        return ['最大前方緩衝 ' + s.maxAheadSec + ' 秒｜播放器修剪緩衝：部分 ' + t.partial + ' 次、重建 ' + t.rebuild + ' 次']
+            .concat(t.recent.map(x => JSON.stringify(x)))
+    })
+    section('日夜對照（目前網路；晚間 19～24 時 vs 其他時段，平均 Mbps／樣本數）', () => {
+        const rows = TimeBuckets.summary()
+        if (!rows.length) return ['（尚無資料）']
+        return rows.map(r => short(r.host) + '：晚間 ' + (r.peak.n ? r.peak.mbps + '（' + r.peak.n + '）' : '—')
+            + '｜其他 ' + (r.off.n ? r.off.mbps + '（' + r.off.n + '）' : '—')
+            + (r.peak.n >= 3 && r.off.n >= 3 && r.off.mbps > 0 ? '｜晚間為其他時段的 ' + Math.round(r.peak.mbps / r.off.mbps * 100) + '%' : ''))
+    })
+    if (lastSplitTest) {
+        section('分流下載實驗', () => {
+            const t = lastSplitTest
+            return [Math.round((Date.now() - t.at) / 1000) + ' 秒前，' + t.hosts.join(' + ') + '，每次 ' + t.bytesMB + 'MB，有效 ' + t.valid + '／' + t.rounds.length + ' 輪',
+                '單節點 ' + t.singleMbps + ' Mbps｜兩節點分流 ' + t.splitMbps + ' Mbps｜倍數 ' + (t.speedup === null ? '—' : t.speedup)]
+        })
+    }
     return lines.join('\n')
 }
 
@@ -5332,6 +5813,7 @@ unsafeWindow.BiliCDN = {
         console.log('頁面發現 CDN:', pageDiscoveredCdn ? pageDiscoveredCdn.split('.')[0] : '（無）')
         console.log('換片判定:', formatVideoResetStats())
         console.log('HTTPDNS:', getHttpDnsStatus())
+        console.log('網路（v1.5.0，節點紀錄依網路分開）:', NetScope.status())
         console.log('WebRTC 阻擋:', BlockWebRTC)
         console.log('改寫統計:', { ...redirectStats })
         console.groupEnd()
@@ -5408,6 +5890,8 @@ unsafeWindow.BiliCDN = {
         Object.keys(cdnFailCount).forEach(k => delete cdnFailCount[k])
         Object.keys(cdnHealth).forEach(k => delete cdnHealth[k])
         try { GM_setValue(CDN_HEALTH_KEY, '{}') } catch {}
+        // v1.5.0：其他網路封存的節點紀錄也一起清掉（累計播放品質與日夜對照是觀察數據，不影響選路，保留）
+        NetScope.reset()
         lastChosenCdn = null
         Object.assign(redirectStats, {
             unstable: 0,
@@ -5559,6 +6043,8 @@ unsafeWindow.BiliCDN = {
             '| 換節點斷路器:', s.breakerSec > 0
                 ? ('已跳脫，' + s.breakerSec + 's 後恢復（換也沒用，瓶頸在頻寬/碼率/跨境線路）')
                 : '未跳脫')
+        console.log('最大前方緩衝:', s.maxAheadSec + 's', '| 播放器修剪緩衝：部分', s.bufferTrims.partial, '次（照常判定）、重建',
+            s.bufferTrims.rebuild, '次（保護期）', s.bufferTrims.recent.length ? s.bufferTrims.recent : '')
         console.groupEnd()
         return s
     },
@@ -5567,6 +6053,25 @@ unsafeWindow.BiliCDN = {
     hedgeTest() {
         Watchdog.hedgeTestOnce()
         console.log('[BiliCDN] 接下來 30 秒內，第一個下載超過 0.15 秒的片段會被當成慢片段處理一次，結果看 BiliCDN.buf()')
+    },
+    // v1.5.0：分流下載實驗（見 runSplitTest）。量「兩個節點各下載一半」會不會比「一個節點下載全部」快。
+    splitTest() {
+        console.log('[BiliCDN] 分流下載實驗開始（3 輪，約下載 12MB；建議先暫停影片）…')
+        return runSplitTest().then(r => {
+            if (r.error) { console.log('[BiliCDN] ' + r.error); return r }
+            console.table(r.rounds)
+            console.log('[BiliCDN] ' + r.hosts.join(' + ') + '：單節點 ' + r.singleMbps + ' Mbps、兩節點分流 ' + r.splitMbps
+                + ' Mbps，倍數 ' + r.speedup + '（有效 ' + r.valid + '／' + r.rounds.length + ' 輪；結果也會出現在診斷報告）')
+            return r
+        })
+    },
+    // v1.5.0：累計播放品質（跨分頁、跨工作階段），與日夜對照
+    quality() {
+        console.group('[BiliCDN] 累計播放品質')
+        formatRescueStats().forEach(l => console.log(l))
+        console.log('日夜對照（目前網路）:', TimeBuckets.summary())
+        console.groupEnd()
+        return { stats: RescueStats.get(), timeOfDay: TimeBuckets.summary() }
     },
     watchdog: {
         start: () => Watchdog.start(),
@@ -5638,6 +6143,19 @@ const startCdnProbe = () => {
 }
 startCdnProbe()
 if (!disabled) scheduleDeadHostReverify()
+// v1.5.0：確認目前是哪個網路（見 NetScope）。不擋任何東西：結果回來前照舊用上次的紀錄。
+// 網路恢復連線（常見於換 Wi-Fi）時立刻再確認一次；長時間開著的分頁另外在 playurl 到達時每 5 分鐘確認一次。
+if (!disabled) {
+    setTimeout(() => { NetScope.check('開啟頁面') }, 0)
+    try { window.addEventListener('online', () => NetScope.check('網路重新連線')) } catch {}
+}
+// 累計統計先存在記憶體、定時合併寫回；離開頁面前把還沒寫的寫掉
+try {
+    window.addEventListener('pagehide', () => {
+        try { RescueStats.flush() } catch {}
+        try { TimeBuckets.flush() } catch {}
+    })
+} catch {}
 
 // ── Tampermonkey 選單 ────────────────────────────────────────────────
 // 所有控制原本都要開 DevTools console 打指令，對非開發者的一般使用者門檻很高。
@@ -5645,6 +6163,7 @@ if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('🔄 重置所有學習狀態', () => { unsafeWindow.BiliCDN.reset(); location.reload() })
     GM_registerMenuCommand('📊 顯示診斷資訊', () => unsafeWindow.BiliCDN.diag())
     GM_registerMenuCommand('🏁 立即測速選節點', () => unsafeWindow.BiliCDN.bakeoff())
+    GM_registerMenuCommand('📈 累計播放品質', () => unsafeWindow.BiliCDN.quality())
     GM_registerMenuCommand('🔍 ' + (Config.verbose ? '關閉' : '開啟') + '詳細記錄',
         () => { unsafeWindow.BiliCDN.verbose(!Config.verbose); location.reload() })
     GM_registerMenuCommand('🌐 HTTPDNS 狀態', () => unsafeWindow.BiliCDN.httpdns())
@@ -5657,6 +6176,8 @@ if (typeof GM_registerMenuCommand === 'function') {
     // 攔截 playurl API 回應，改寫 base_url + backup_url
     interceptNetResponse((response, url) => {
         if (disabled || !isPlayUrlApi(url)) return
+        // v1.5.0：長時間開著的分頁可能中途換了網路，有新的播放資訊時順便確認（每 5 分鐘最多一次，非同步、不擋這次改寫）
+        try { NetScope.maybeRecheck('換片') } catch {}
         // v1.3.4：原本這行是 `if (response === null) return true`。回傳值只要不是
         // undefined 就會被當成「新的回應內容」沿用下去 —— 也就是把回應換成布林值
         // `true`，呼叫端讀到的 responseText 會變成 true。改成直接回傳 undefined，
